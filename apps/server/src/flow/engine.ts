@@ -8,11 +8,14 @@
 //                                                                                        too when the ticket has review verdicts; a ticket
 //                                                                                        recorded merged is skipped; without a record, the
 //                                                                                        newest commit seen, labelled so
-//   conflict, no_pr  the gate recorded a PR needing a rebase, or no PR, that long        -> the ticket's unit lead: rebase it, or open the PR
+//   conflict, no_pr  the gate recorded a PR needing a rebase, or no PR (at once, T-2018) -> the ticket's unit lead: rebase it, or open the PR
 //   qa      in review, no verdict on the head, nobody on it for `flow.qaAfterMin`   -> a peer lead, round robin, never the author's: QA-ASK
 //                                                                                        as one batch (D-93, T-1987): at most 8 per peer per
 //                                                                                        message; a ticket already in a live batch is skipped
 //   idle    a lead idle `flow.idleAfterMin` with open work in its unit, under cap   -> that lead, its next tickets (oldest high priority first)
+//   idle_lanes  a lead's unit has conflicts, no_pr or open work while its builders idle -> that lead: the idle lane ids, the stale workers to
+//               `flow.laneIdleMin`, its workers idle `flow.staleLaneMin` hold its cap,     end, "no builder alive", and the next items
+//               or it has conflicts/no_pr and no live builder (T-2018)                   (conflicts, then no_pr, then oldest high priority)
 //   bypass  a lead that was in Bypass is not now                                      -> reported only (audit and the card): see below
 //   stall   nothing done in `flow.stallHours` while tickets wait in review           -> the owner, once, if it lasts `flow.notifyAfterHours`
 //                                                                                        after the first nudge
@@ -46,7 +49,7 @@ import type { ClockPort } from '../autotransfer/ports.js';
 import type { NotifyBus } from '../notify/bus.js';
 import type { AuditInput } from '../platform/audit.js';
 import { evaluateVerdicts, type StoredVerdict } from '../tickets/verdicts.js';
-import { crewRoot, lineage, parseLeadPeerGroups, resolveHead, parsePrograms, type FlowProgram, type SessionReader } from './programs.js';
+import { crewRoot, isBuilderLaneName, lineage, parseLeadPeerGroups, resolveHead, parsePrograms, type FlowProgram, type SessionReader } from './programs.js';
 import { flowOn, flowPaused, flowProgramsRaw, flowThresholds, type FlowSettingsReader, type FlowThresholds } from './settings.js';
 import { trimState, type FlowState, type FlowStatePort } from './store.js';
 
@@ -289,7 +292,8 @@ export class FlowEngine {
       if (recorded.length && !pending.length) continue;
       const pr = pending[0] ?? null;
       if (pr && (pr.state === 'conflict' || pr.state === 'no_pr')) {
-        if (now - ms(pr.at) >= t.mergeAfterMs) (pr.state === 'conflict' ? conflict : noPr).push({ t: x, pr });
+        // T-2018: at once, the round they are seen (the rate limit still holds): 15 PRs sat in conflict while builders idled.
+        (pr.state === 'conflict' ? conflict : noPr).push({ t: x, pr });
         continue;
       }
       const verdicts = this.#d.tickets.verdicts(x.id);
@@ -343,8 +347,8 @@ export class FlowEngine {
         const n = items.length;
         await this.#tell(c, cond, l, heads.get(l) ?? null, resolved.get(l)?.why ?? null, items.map((i) => i.t.id), [
           cond === 'conflict'
-            ? `${FLOW_PREFIX} the merge gate recorded a conflict on ${plural(n, 'pull request')} of your unit for ${t.mergeAfterMs / MIN} min or more (program ${p.name}). Send ${n === 1 ? 'it' : 'each'} back to its builder for a rebase onto the base branch; QA then verifies the new head:`
-            : `${FLOW_PREFIX} the merge gate recorded no pull request for ${plural(n, 'ticket')} of your unit in review for ${t.mergeAfterMs / MIN} min or more (program ${p.name}). Open the PR for each (or have its builder open it), or say on the ticket why not:`,
+            ? `${FLOW_PREFIX} the merge gate recorded a conflict on ${plural(n, 'pull request')} of your unit (program ${p.name}). Send ${n === 1 ? 'it' : 'each'} back to its builder for a rebase onto the base branch; QA then verifies the new head:`
+            : `${FLOW_PREFIX} the merge gate recorded no pull request for ${plural(n, 'ticket')} of your unit in review (program ${p.name}). Open the PR for each (or have its builder open it), or say on the ticket why not:`,
           ...items.slice(0, FLOW_LIMITS.ticketsPerMessage).map((i) => `- ${ref(i.t)} ${i.pr.repo}${i.pr.pr ? `#${i.pr.pr}` : ''}${i.pr.prHead ? ` head ${i.pr.prHead}` : ''}`),
           ...more(n),
         ]);
@@ -412,6 +416,70 @@ export class FlowEngine {
       ]);
     }
 
+    // T-2018 idle lanes: a lead that may be told (reachable: live, not stopped by a person, Keep going not paused for it) whose unit has a
+    // conflict, a missing PR or open work, and that has (1) builder workers (direct children of any id it went by, a builder role name) idle
+    // past `flow.laneIdleMin`, (2) direct workers of any role idle past `flow.staleLaneMin` (they hold its worker cap: end them to free a
+    // slot), or (3) conflicts or missing PRs and no live builder at all (spawn one). The lead acts; the watchdog only names the lanes and the
+    // next items, and never ends or starts a session itself. QA and review lanes are never counted as idle builders (they take QA-ASK batches).
+    let idleLanes = 0;
+    const idleFor = (s: ChatSession) => now - ms(s.lastActivityAt);
+    const quiet = (s: ChatSession) => s.state !== 'working' && s.state !== 'starting' && s.waiting === 0 && !s.busySince && (s.agentsRunning ?? 0) === 0;
+    // An agent name is printed only in the shape of one (a role word): anything else is left out of the message.
+    const named = (s: ChatSession) => (s.agent && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(s.agent.toLowerCase()) ? ` ${s.agent.toLowerCase()}` : '');
+    for (const l of leads) {
+      if (!reachable(l)) continue;
+      const h = heads.get(l)!;
+      const seen = new Set<string>();
+      const workers: ChatSession[] = [];
+      for (const id of new Set([h.id, ...lineOf(l)]))
+        for (const s of chat.list({ parentId: id })) {
+          if (s.parentId !== id || seen.has(s.id) || ended(s)) continue;
+          seen.add(s.id);
+          workers.push(s);
+        }
+      const builders = workers.filter((s) => s.process !== 'gone' && isBuilderLaneName(s.agent));
+      const lanes = builders.filter((s) => s.state === 'idle' && quiet(s) && idleFor(s) >= t.laneIdleMs);
+      const stale = workers.filter((s) => quiet(s) && idleFor(s) >= t.staleLaneMs);
+      const mine = <T extends { t: TicketItem }>(xs: T[]) => xs.filter((i) => leadOf(i.t) === l);
+      const conf = mine(conflict);
+      const nop = mine(noPr);
+      const work = unitOpen
+        .filter((x) => leadOf(x) === l)
+        .sort((a, b) => rank(a.priority) - rank(b.priority) || ms(a.createdAt) - ms(b.createdAt) || a.number - b.number);
+      if (!conf.length && !nop.length && !work.length) continue;
+      const noBuilder = !builders.length && conf.length + nop.length > 0;
+      if (!lanes.length && !stale.length && !noBuilder) continue;
+      idleLanes += new Set([...lanes, ...stale].map((s) => s.id)).size;
+      const oldest = (a: ChatSession, b: ChatSession) => ms(a.lastActivityAt) - ms(b.lastActivityAt) || a.id.localeCompare(b.id);
+      lanes.sort(oldest);
+      stale.sort(oldest);
+      const pr = (m: TicketMergeStatus) => `${m.repo}${m.pr ? `#${m.pr}` : ''}`;
+      const rows = [
+        ...conf.map((i) => ({ id: i.t.id, line: `- ${ref(i.t)} conflict ${pr(i.pr)}: rebase onto the base branch` })),
+        ...nop.map((i) => ({ id: i.t.id, line: `- ${ref(i.t)} no PR ${pr(i.pr)}: open the PR` })),
+        ...work.slice(0, 5).map((x) => ({ id: x.id, line: `- ${ref(x)} ${x.priority} ${x.status}` })),
+      ];
+      const n = rows.length;
+      const cap = FLOW_LIMITS.ticketsPerMessage;
+      await this.#tell(c, 'idle_lanes', l, h, null, rows.map((r) => r.id), [
+        `${FLOW_PREFIX} your unit has work and lanes that do not move it (program ${p.name}).`,
+        ...(lanes.length
+          ? [`${plural(lanes.length, 'builder lane')} idle ${t.laneIdleMs / MIN} min or more:`, ...lanes.slice(0, cap).map((s) => `- ${s.id}${named(s)} idle ${Math.floor(idleFor(s) / MIN)} min`)]
+          : []),
+        ...(noBuilder ? ['No builder alive: spawn one for the conflicts and missing PRs below.'] : []),
+        ...(stale.length
+          ? [
+              `End these to free slots (${plural(stale.length, 'worker')} idle ${t.staleLaneMs / MIN} min or more hold your worker cap; the watchdog never ends a session):`,
+              ...stale.slice(0, cap).map((s) => `- ${s.id}${named(s)} idle ${Math.floor(idleFor(s) / MIN)} min`),
+            ]
+          : []),
+        'The next items, conflicts first:',
+        ...rows.slice(0, cap).map((r) => r.line),
+        ...more(n),
+        lanes.length ? 'Send each to an idle lane, or say on the ticket why not.' : 'Start a builder for each, or say on the ticket why not.',
+      ]);
+    }
+
     // (d) Bypass lost: reported only. A head asleep or gone whose own newest record says its sleep kept Bypass is not lost: its wake puts it
     // back through every gate (the policy, the capability, the person's own entry), and that wake is the only path the portal may take.
     let bypass = 0;
@@ -457,7 +525,7 @@ export class FlowEngine {
       mergeGate: gate,
       mergeGateLive: gateHead?.id ?? null,
       leads,
-      counts: { merge: merge.length, qa: qa.length, idle, bypass, stall: stalled ? 1 : 0, conflict: conflict.length, no_pr: noPr.length },
+      counts: { merge: merge.length, qa: qa.length, idle, bypass, stall: stalled ? 1 : 0, conflict: conflict.length, no_pr: noPr.length, idle_lanes: idleLanes },
       inReview: inReview.length,
       doneRecent,
       stallSince: stall ? iso(stall.since) : null,
@@ -575,6 +643,7 @@ const NOTE: Record<FlowCondition, string> = {
   stall: 'Told the owner the program has stalled.',
   conflict: 'Told a unit lead which pull requests need a rebase.',
   no_pr: 'Told a unit lead which tickets in review have no pull request.',
+  idle_lanes: 'Told a lead which of its lanes are idle or stale, or that no builder is alive, and what its unit waits on.',
 };
 
 const more = (n: number) => (n > FLOW_LIMITS.ticketsPerMessage ? [`- and ${n - FLOW_LIMITS.ticketsPerMessage} more`] : []);
@@ -595,7 +664,7 @@ function emptyView(p: FlowProgram, enabled: boolean, ok: boolean): FlowProgramVi
     mergeGate: p.mergeGate,
     mergeGateLive: null,
     leads: [],
-    counts: { merge: 0, qa: 0, idle: 0, bypass: 0, stall: 0, conflict: 0, no_pr: 0 },
+    counts: { merge: 0, qa: 0, idle: 0, bypass: 0, stall: 0, conflict: 0, no_pr: 0, idle_lanes: 0 },
     inReview: 0,
     doneRecent: 0,
     stallSince: null,
